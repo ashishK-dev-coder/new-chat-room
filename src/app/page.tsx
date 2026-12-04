@@ -80,6 +80,8 @@ export default function WordChatApp() {
   // Session & Identity: Distinct author identity per tab / window (Author 1 vs Author 2)
   const [tabAuthorId, setTabAuthorId] = useState<string>('author-1');
   const tabAuthorIdRef = useRef<string>('author-1');
+  const [isIdentityReady, setIsIdentityReady] = useState<boolean>(false);
+  const hasConfirmedIdentityRef = useRef<boolean>(false);
   const markedSeenIdsRef = useRef<Set<string>>(new Set());
   const isSseConnectedRef = useRef<boolean>(false);
   const sentMsgIdsRef = useRef<Set<string>>(new Set());
@@ -105,6 +107,7 @@ export default function WordChatApp() {
   // Initialize persistent device identity token (NO EXPIRY, survives reload, auto-logout, and panic wipe)
   useEffect(() => {
     let authorId: 'author-1' | 'author-2' = 'author-1';
+    let confirmed = false;
     try {
       const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
       const urlAuthor = params?.get('author') || params?.get('a');
@@ -123,36 +126,50 @@ export default function WordChatApp() {
 
       if (urlAuthor === '2' || urlAuthor === 'author-2') {
         authorId = 'author-2';
+        confirmed = true;
       } else if (urlAuthor === '1' || urlAuthor === 'author-1') {
         authorId = 'author-1';
+        confirmed = true;
       } else {
         // Retrieve persistent permanent device author token (no expiration)
         const permAuthor = localStorage.getItem('word_permanent_device_author_id');
         if (permAuthor === 'author-1' || permAuthor === 'author-2') {
           authorId = permAuthor;
+          confirmed = true;
         } else {
-          // Check saved password
           const permPwd = localStorage.getItem('word_permanent_device_password');
           if (permPwd === '222') {
             authorId = 'author-2';
+            confirmed = true;
           } else {
             const stored = sessionStorage.getItem('word_tab_author_id');
             if (stored === 'author-1' || stored === 'author-2') {
               authorId = stored;
+              confirmed = true;
             } else {
               const storedPwd = sessionStorage.getItem('word_tab_password');
-              authorId = storedPwd === '222' ? 'author-2' : 'author-1';
+              if (storedPwd) {
+                authorId = storedPwd === '222' ? 'author-2' : 'author-1';
+                confirmed = true;
+              }
             }
           }
         }
       }
-      localStorage.setItem('word_permanent_device_author_id', authorId);
-      sessionStorage.setItem('word_tab_author_id', authorId);
+
+      // Only persist device author token when confirmed by URL param or prior authentication;
+      // never stamp an unauthenticated fresh browser as 'author-1' before login!
+      if (confirmed) {
+        localStorage.setItem('word_permanent_device_author_id', authorId);
+        sessionStorage.setItem('word_tab_author_id', authorId);
+      }
     } catch {
       authorId = 'author-1';
     }
+    hasConfirmedIdentityRef.current = confirmed;
     setTabAuthorId(authorId);
     tabAuthorIdRef.current = authorId;
+    setIsIdentityReady(true);
   }, []);
 
   const toggleAutoSave = useCallback(() => {
@@ -469,112 +486,138 @@ export default function WordChatApp() {
   };
 
   // Sync Push Subscription with backend (enables high-urgency lockscreen notifications on mobile)
-  const syncPushSubscription = useCallback(async (explicitAuthorId?: string, currentRoom?: string) => {
-    if (
-      typeof window === 'undefined' ||
-      !('serviceWorker' in navigator) ||
-      !('PushManager' in window) ||
-      Notification.permission !== 'granted'
-    ) {
-      return;
-    }
+  // Strictly subscribes ONLY when device identity is confirmed, and tells SW its exact authorId.
+  const syncPushSubscription = useCallback(
+    async (explicitAuthorId?: string, currentRoom?: string, authPassword?: string) => {
+      if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+        return;
+      }
 
-    const resolvedAuthor =
-      (explicitAuthorId && explicitAuthorId.trim()) ||
-      tabAuthorIdRef.current ||
-      tabAuthorId ||
-      (typeof window !== 'undefined' ? localStorage.getItem('word_permanent_device_author_id') : null) ||
-      (typeof window !== 'undefined' ? sessionStorage.getItem('word_tab_author_id') : null) ||
-      'author-1';
+      const resolvedAuthor =
+        explicitAuthorId === 'author-2' || explicitAuthorId === 'author-1'
+          ? explicitAuthorId
+          : tabAuthorIdRef.current === 'author-2' || tabAuthorIdRef.current === 'author-1'
+          ? tabAuthorIdRef.current
+          : null;
 
-    const resolvedRoom = currentRoom || roomId || 'default-room';
+      // Never auto-register an unauthenticated device under default 'author-1'
+      if (!resolvedAuthor || (!explicitAuthorId && !hasConfirmedIdentityRef.current && !isUnlockedRef.current)) {
+        return;
+      }
 
-    try {
-      const reg = await navigator.serviceWorker.ready;
-      if (!reg.pushManager) return;
-
-      let sub = await reg.pushManager.getSubscription();
-      if (!sub) {
-        const vapidKey =
-          process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ||
-          'BJoR3CU5b1ewC5Wl_6bivArwSQW3hI_WweyJfqYHEU-3olmFPExu6sHgxOhhsc6GucQ_5NmHa4w30ueVW4Rvdk0';
-
-        try {
-          sub = await reg.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: urlBase64ToUint8Array(vapidKey),
-          });
-        } catch {
-          // If key mismatch or broken push registration, clear and retry
-          const existing = await reg.pushManager.getSubscription();
-          if (existing) {
-            await existing.unsubscribe().catch(() => {});
-          }
-          sub = await reg.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: urlBase64ToUint8Array(vapidKey),
+      // Always keep Service Worker author identity synced even before Notification.permission check
+      try {
+        if (navigator.serviceWorker.controller) {
+          navigator.serviceWorker.controller.postMessage({
+            type: 'SET_AUTHOR_IDENTITY',
+            authorId: resolvedAuthor,
           });
         }
-      }
-
-      if (sub) {
-        await fetch('/api/chat/push-subscription', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            roomId: resolvedRoom,
-            authorId: resolvedAuthor,
-            subscription: sub.toJSON(),
-          }),
+        const regReady = await navigator.serviceWorker.ready;
+        regReady.active?.postMessage({
+          type: 'SET_AUTHOR_IDENTITY',
+          authorId: resolvedAuthor,
         });
+      } catch {
+        // ignore
       }
-    } catch (err) {
-      console.warn('Push subscription notice:', err);
-    }
-  }, [roomId, tabAuthorId]);
 
-  // Register Service Worker for mobile system notifications, sound, & lockscreen push
-  useEffect(() => {
-    if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-      navigator.serviceWorker
-        .register('/sw.js')
-        .then(() => {
-          if (Notification.permission === 'granted') {
-            syncPushSubscription(tabAuthorIdRef.current || tabAuthorId, roomId);
+      if (!('PushManager' in window) || Notification.permission !== 'granted') {
+        return;
+      }
+
+      const resolvedRoom = currentRoom || roomId || 'default-room';
+
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        if (!reg.pushManager) return;
+
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          const vapidKey =
+            process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ||
+            'BJoR3CU5b1ewC5Wl_6bivArwSQW3hI_WweyJfqYHEU-3olmFPExu6sHgxOhhsc6GucQ_5NmHa4w30ueVW4Rvdk0';
+
+          try {
+            sub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(vapidKey),
+            });
+          } catch {
+            // If key mismatch or broken push registration, clear and retry
+            const existing = await reg.pushManager.getSubscription();
+            if (existing) {
+              await existing.unsubscribe().catch(() => {});
+            }
+            sub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(vapidKey),
+            });
           }
-        })
-        .catch(() => {});
-    }
-  }, [roomId, tabAuthorId, syncPushSubscription]);
+        }
 
-  // Keep push subscription in sync whenever author identity changes
+        if (sub) {
+          await fetch('/api/chat/push-subscription', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              roomId: resolvedRoom,
+              authorId: resolvedAuthor,
+              password: authPassword || undefined,
+              subscription: sub.toJSON(),
+            }),
+          });
+        }
+      } catch (err) {
+        console.warn('Push subscription notice:', err);
+      }
+    },
+    [roomId]
+  );
+
+  // Register Service Worker and keep push subscription synced ONLY after identity is ready & confirmed
   useEffect(() => {
-    if (tabAuthorId && typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
-      syncPushSubscription(tabAuthorId, roomId);
-    }
-  }, [tabAuthorId, roomId, syncPushSubscription]);
+    if (!isIdentityReady || typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+
+    navigator.serviceWorker
+      .register('/sw.js')
+      .then(() => {
+        if (hasConfirmedIdentityRef.current || isUnlockedRef.current) {
+          syncPushSubscription(tabAuthorIdRef.current || tabAuthorId, roomId);
+        }
+      })
+      .catch(() => {});
+  }, [isIdentityReady, roomId, tabAuthorId, syncPushSubscription]);
 
   // Request browser notification permission helper
-  const requestNotificationPermission = useCallback(async () => {
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      if (Notification.permission === 'default') {
-        try {
-          const res = await Notification.requestPermission();
-          if (res === 'granted') {
-            syncPushSubscription(tabAuthorIdRef.current || tabAuthorId, roomId);
+  const requestNotificationPermission = useCallback(
+    async (explicitAuthorId?: string, authPassword?: string) => {
+      if (typeof window !== 'undefined' && 'Notification' in window) {
+        if (Notification.permission === 'default') {
+          try {
+            const res = await Notification.requestPermission();
+            if (res === 'granted' && (explicitAuthorId || hasConfirmedIdentityRef.current || isUnlockedRef.current)) {
+              syncPushSubscription(explicitAuthorId || tabAuthorIdRef.current || tabAuthorId, roomId, authPassword);
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
+        } else if (
+          Notification.permission === 'granted' &&
+          (explicitAuthorId || hasConfirmedIdentityRef.current || isUnlockedRef.current)
+        ) {
+          syncPushSubscription(explicitAuthorId || tabAuthorIdRef.current || tabAuthorId, roomId, authPassword);
         }
-      } else if (Notification.permission === 'granted') {
-        syncPushSubscription(tabAuthorIdRef.current || tabAuthorId, roomId);
       }
-    }
-  }, [roomId, tabAuthorId, syncPushSubscription]);
+    },
+    [roomId, tabAuthorId, syncPushSubscription]
+  );
 
   // Heartbeat to Service Worker: Notifies SW in real-time whether document is actively focused & unlocked
   // This allows SW push listener to instantly differentiate screen-off/pocket from active reading
   useEffect(() => {
+    if (!isIdentityReady) return;
+
     const notifyServiceWorkerState = (forcedInactive?: boolean) => {
       if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker.controller) {
         const isActivelyFocused =
@@ -585,10 +628,16 @@ export default function WordChatApp() {
           document.visibilityState === 'visible' &&
           (typeof document.hasFocus === 'function' ? document.hasFocus() : true);
 
+        const activeAuthor =
+          hasConfirmedIdentityRef.current || isUnlockedRef.current
+            ? tabAuthorIdRef.current || tabAuthorId
+            : undefined;
+
         navigator.serviceWorker.controller.postMessage({
           type: 'CLIENT_STATE',
           isActivelyFocused,
           isUnlocked: isUnlockedRef.current,
+          authorId: activeAuthor,
           timestamp: Date.now(),
         });
       }
@@ -598,17 +647,25 @@ export default function WordChatApp() {
     const interval = setInterval(() => notifyServiceWorkerState(), 3000);
     const handleFocus = () => notifyServiceWorkerState(false);
     const handleBlur = () => notifyServiceWorkerState(true);
+    const handleControllerChange = () => notifyServiceWorkerState();
 
     window.addEventListener('focus', handleFocus);
     window.addEventListener('blur', handleBlur);
     window.addEventListener('pagehide', handleBlur);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
+    }
 
     const handleVis = () => {
       if (document.hidden || document.visibilityState !== 'visible') {
         notifyServiceWorkerState(true);
       } else {
         notifyServiceWorkerState(false);
-        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        if (
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted' &&
+          (hasConfirmedIdentityRef.current || isUnlockedRef.current)
+        ) {
           syncPushSubscription(tabAuthorIdRef.current || tabAuthorId, roomId);
         }
       }
@@ -620,14 +677,17 @@ export default function WordChatApp() {
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('blur', handleBlur);
       window.removeEventListener('pagehide', handleBlur);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
+      }
       document.removeEventListener('visibilitychange', handleVis);
     };
-  }, [roomId, tabAuthorId, syncPushSubscription]);
+  }, [isIdentityReady, roomId, tabAuthorId, syncPushSubscription]);
 
   // Trigger non-spam stealth system notification with phone's default chime/vibration
   // ONLY suppressed when user is in preview or actively looking at the unlocked document
   // ALWAYS triggers when mobile screen is OFF, phone is locked, tab is hidden, or in Protected View
-  const showWordNotification = useCallback(async () => {
+  const showWordNotification = useCallback(async (messageId?: string) => {
     if (typeof window === 'undefined') return;
 
     const isInCall =
@@ -651,7 +711,7 @@ export default function WordChatApp() {
     if ('Notification' in window && Notification.permission === 'granted') {
       const notifTitle = 'Document Notice';
       const notifBody = 'New clause updated in working document.';
-      const notifTag = 'doc-notice-' + Date.now();
+      const notifTag = messageId ? `doc-notice-${messageId}` : `doc-notice-${Date.now()}`;
 
       // 1. Try Service Worker showNotification (Always ring & vibrate for each incoming clause!)
       if ('serviceWorker' in navigator) {
@@ -695,14 +755,7 @@ export default function WordChatApp() {
   // Multi-engine notification sound with single-chime guarantee (no double-beep/echo)
   // Fires when user is locked in Protected View (!isUnlocked) or away/minimized/screen-off
   // STRICTLY SILENT ONLY when user is actively focused on unlocked chat or in preview
-  const playNotificationSound = useCallback(() => {
-    // Cooldown throttle: Prevent duplicate audio firing within 1.2 seconds
-    const now = Date.now();
-    if (now - lastSoundPlayedAtRef.current < 1200) {
-      return;
-    }
-    lastSoundPlayedAtRef.current = now;
-
+  const playNotificationSound = useCallback((messageId?: string) => {
     const isInCall =
       isPreviewActiveRef.current ||
       showPreviewConfirmRef.current ||
@@ -721,6 +774,13 @@ export default function WordChatApp() {
       return;
     }
 
+    // Cooldown throttle: Prevent duplicate audio firing within 1.2 seconds
+    const now = Date.now();
+    if (now - lastSoundPlayedAtRef.current < 1200) {
+      return;
+    }
+    lastSoundPlayedAtRef.current = now;
+
     // 1. Mobile tactile haptic vibration (when locked on-screen in Protected View)
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
       try {
@@ -731,7 +791,7 @@ export default function WordChatApp() {
     }
 
     // 2. Native System Notification with Word disguise (shows on laptop OS and mobile)
-    showWordNotification();
+    showWordNotification(messageId);
 
     // 3. Play audio chime on laptop (runs even when minimized or backgrounded)
     if (audioElRef.current) {
@@ -759,6 +819,7 @@ export default function WordChatApp() {
   // Switch Author role (Author 1 <-> Author 2) for immediate multi-window pair testing
   const switchAuthorRole = useCallback(
     (newRole: 'author-1' | 'author-2') => {
+      hasConfirmedIdentityRef.current = true;
       setTabAuthorId(newRole);
       tabAuthorIdRef.current = newRole;
       if (typeof window !== 'undefined') {
@@ -1300,7 +1361,7 @@ export default function WordChatApp() {
 
   // Connect to Server-Sent Events (SSE) with auto-healing reconnect watchdog
   useEffect(() => {
-    if (!tabAuthorId) return;
+    if (!isIdentityReady || !tabAuthorId) return;
 
     let eventSource: EventSource | null = null;
     let isMounted = true;
@@ -1440,7 +1501,7 @@ export default function WordChatApp() {
                   if (!isUnlockedRef.current) {
                     setIsFontColorBlinking(true);
                   }
-                  playNotificationSoundRef.current();
+                  playNotificationSoundRef.current(incomingMsg.id);
                 }
 
                 const isActivelyViewing =
@@ -1562,10 +1623,11 @@ export default function WordChatApp() {
         eventSource.close();
       }
     };
-  }, [roomId, tabAuthorId]);
+  }, [isIdentityReady, roomId, tabAuthorId]);
 
   // Instantly notify server when author leaves or closes the tab/page ("cuts the page")
   useEffect(() => {
+    if (!isIdentityReady) return;
     const sendLeaveBeacon = () => {
       const activeId = tabAuthorIdRef.current || tabAuthorId;
       if (!activeId || !roomId) return;
@@ -1601,17 +1663,21 @@ export default function WordChatApp() {
       window.removeEventListener('beforeunload', sendLeaveBeacon);
       sendLeaveBeacon();
     };
-  }, [roomId, tabAuthorId]);
+  }, [isIdentityReady, roomId, tabAuthorId]);
 
   // Unified Adaptive Sync & Presence Engine (Dramatically cuts network requests & Redis commands)
   useEffect(() => {
-    if (!tabAuthorId) return;
+    if (!isIdentityReady || !tabAuthorId) return;
 
     let isMounted = true;
     let syncTimeout: NodeJS.Timeout | null = null;
     let lastSyncTag = '';
 
     const runSync = async () => {
+      if (syncTimeout) {
+        clearTimeout(syncTimeout);
+        syncTimeout = null;
+      }
       const activeId = tabAuthorIdRef.current || tabAuthorId;
       if (!activeId || !roomId || !isMounted) return;
 
@@ -1657,7 +1723,10 @@ export default function WordChatApp() {
               const isInPreview =
                 isPreviewActiveRef.current ||
                 showPreviewConfirmRef.current ||
-                incomingPreviewInviteRef.current !== null;
+                incomingPreviewInviteRef.current !== null ||
+                isVoiceCallActiveRef.current ||
+                showVoiceCallConfirmRef.current ||
+                incomingVoiceInviteRef.current !== null;
               const isActivelyFocused =
                 isUnlockedRef.current &&
                 typeof document !== 'undefined' &&
@@ -1670,7 +1739,7 @@ export default function WordChatApp() {
                 if (!isUnlockedRef.current) {
                   setIsFontColorBlinking(true);
                 }
-                playNotificationSoundRef.current();
+                playNotificationSoundRef.current(unnotifiedPeerMessages[0]?.id);
               }
             }
 
@@ -1783,7 +1852,7 @@ export default function WordChatApp() {
       if (syncTimeout) clearTimeout(syncTimeout);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [roomId, tabAuthorId, playNotificationSound, isPreviewActive, showPreviewConfirm, incomingPreviewInvite]);
+  }, [isIdentityReady, roomId, tabAuthorId, playNotificationSound, isPreviewActive, showPreviewConfirm, incomingPreviewInvite]);
 
   // Auto-cut video preview and voice call immediately if THIS author logs out
   useEffect(() => {
@@ -1935,6 +2004,10 @@ export default function WordChatApp() {
 
       const data = await res.json();
       if (data?.message) {
+        if (data.message.id) {
+          sentMsgIdsRef.current.add(data.message.id);
+          notifiedMsgIdsRef.current.add(data.message.id);
+        }
         setMessages((prev) => {
           const { next } = mergeAndSortMessages(prev, [data.message]);
           return next;
@@ -2027,6 +2100,7 @@ export default function WordChatApp() {
       const data = await res.json();
       if (res.ok && data.success) {
         const authenticatedAuthorId = data.authorId || tabAuthorId;
+        hasConfirmedIdentityRef.current = true;
         setTabAuthorId(authenticatedAuthorId);
         tabAuthorIdRef.current = authenticatedAuthorId;
         setIsUnlocked(true);
@@ -2043,15 +2117,19 @@ export default function WordChatApp() {
           sessionStorage.setItem('word_tab_password', pwdAttempt);
           sessionStorage.setItem(`word_unlocked_${roomId}`, 'true');
         }
-        requestNotificationPermission();
-        syncPushSubscription(authenticatedAuthorId, roomId);
+        // Register & deduplicate Web Push subscription exclusively for the authenticated author
+        requestNotificationPermission(authenticatedAuthorId, pwdAttempt);
         if (data.messages) {
+          data.messages.forEach((m: ChatMessage) => {
+            if (m.id) notifiedMsgIdsRef.current.add(m.id);
+          });
           setMessages(data.messages.slice(-4));
           const activeId = authenticatedAuthorId;
           const peerUnread = data.messages
             .filter((m: ChatMessage) => m.senderId !== activeId && m.status !== 'seen')
             .map((m: ChatMessage) => m.id);
           if (peerUnread.length > 0) {
+            peerUnread.forEach((id: string) => markedSeenIdsRef.current.add(id));
             fetch('/api/chat/seen', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },

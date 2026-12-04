@@ -62,7 +62,7 @@ export const WordStatusBar: React.FC<WordStatusBarProps> = ({
 
         <button
           onClick={() => {
-            if (onSwitchAuthorRole) {
+            if (isUnlocked && onSwitchAuthorRole) {
               onSwitchAuthorRole(currentAuthorId === 'author-2' ? 'author-1' : 'author-2');
             }
           }}

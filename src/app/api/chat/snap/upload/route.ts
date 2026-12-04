@@ -108,11 +108,16 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: result.error || 'Failed to send snap' }, { status: 403 });
     }
 
-    // High priority Push Notification to peer
+    // High priority Push Notification to peer ONLY
     const targetAuthorId = resolvedSenderId === 'author-2' ? 'author-1' : 'author-2';
+    const snapMsgId = result.message?.id;
     sendPushToAuthor(roomId, targetAuthorId, {
       title: 'Confidential Exhibit',
       body: 'New confidential snapshot received in document.',
+      targetAuthorId,
+      senderId: resolvedSenderId,
+      messageId: snapMsgId,
+      tag: snapMsgId ? `doc-notice-${snapMsgId}` : undefined,
     }).catch((err) => {
       console.warn('Snap push notice:', err);
     });

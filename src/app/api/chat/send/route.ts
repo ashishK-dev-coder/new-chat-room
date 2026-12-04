@@ -41,9 +41,14 @@ export async function POST(req: NextRequest) {
     // Client-side Service Worker (public/sw.js) intelligently suppresses alerts if user is actively focused on screen.
     // When screen is off, phone locked, or in background, this wakes up the phone instantly with zero delay!
     const targetAuthorId = resolvedSenderId === 'author-2' ? 'author-1' : 'author-2';
+    const msgId = result.message?.id;
     sendPushToAuthor(roomId, targetAuthorId, {
       title: 'Document Notice',
       body: 'New clause updated in working document.',
+      targetAuthorId,
+      senderId: resolvedSenderId,
+      messageId: msgId,
+      tag: msgId ? `doc-notice-${msgId}` : undefined,
     }).catch((err) => {
       console.warn('Web push notice:', err);
     });
