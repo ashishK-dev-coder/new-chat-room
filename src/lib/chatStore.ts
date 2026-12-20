@@ -758,6 +758,7 @@ export interface WebRTCSignal {
     | 'preview-accept'
     | 'preview-decline'
     | 'preview-end'
+    | 'preview-camera-state'
     | 'offer'
     | 'answer'
     | 'candidate'

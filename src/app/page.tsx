@@ -221,15 +221,15 @@ export default function WordChatApp() {
   const [isFullScreenVideo, setIsFullScreenVideo] = useState<boolean>(false);
   const [isDraggingSplitter, setIsDraggingSplitter] = useState<boolean>(false);
 
-  // Auto-detect mobile portrait screen for optimal vertical/horizontal split
+  // Auto-detect mobile screen width (< 640px) without breaking when mobile soft keyboard resizes innerHeight
+  const prevIsSmallScreenRef = useRef<boolean | null>(null);
   useEffect(() => {
     const handleResize = () => {
-      const isPortrait = window.innerWidth < 640 && window.innerHeight > window.innerWidth;
-      setIsMobilePortrait(isPortrait);
-      if (isPortrait) {
-        setVideoLayoutOrientation('vertical');
-      } else {
-        setVideoLayoutOrientation('horizontal');
+      const isSmallScreen = window.innerWidth < 640;
+      setIsMobilePortrait(isSmallScreen);
+      if (prevIsSmallScreenRef.current !== isSmallScreen) {
+        prevIsSmallScreenRef.current = isSmallScreen;
+        setVideoLayoutOrientation(isSmallScreen ? 'vertical' : 'horizontal');
       }
     };
     handleResize();
@@ -261,7 +261,7 @@ export default function WordChatApp() {
         // Video is on BOTTOM
         pct = ((rect.bottom - e.clientY) / rect.height) * 100;
       }
-      const clamped = Math.round(Math.max(25, Math.min(55, pct)));
+      const clamped = Math.round(Math.max(25, Math.min(50, pct)));
       setVideoSplitPercent(clamped);
     } else {
       let pct: number;
@@ -274,7 +274,7 @@ export default function WordChatApp() {
         const relativeX = rect.right - e.clientX;
         pct = (relativeX / rect.width) * 100;
       }
-      // Clamped between 25% and 50% (Chat stays at 75% to 50%)
+      // Clamped between 25% and 50% (Chat stays at ~75% to ~50%)
       const clamped = Math.round(Math.max(25, Math.min(50, pct)));
       setVideoSplitPercent(clamped);
     }
@@ -2164,7 +2164,7 @@ export default function WordChatApp() {
 
   return (
     <div
-      className={`flex flex-col h-[100dvh] h-screen w-screen overflow-hidden select-none transition-colors ${
+      className={`flex flex-col h-[100dvh] w-full overflow-hidden select-none transition-colors ${
         darkMode ? 'bg-[#181818] text-[#e0e0e0]' : 'bg-[#f3f2f1] text-[#201f1e]'
       }`}
     >
@@ -2258,23 +2258,12 @@ export default function WordChatApp() {
           isMobilePortrait && videoLayoutOrientation === 'vertical' ? 'flex-col' : 'flex-row'
         }`}
       >
-        {/* Chat / Document Canvas: taking 60% - 70% width */}
+        {/* Chat / Document Canvas: automatically fills remaining ~60% - 75% without overflowing divider */}
         <div
-          className="flex flex-col h-full min-h-0 min-w-0 overflow-hidden transition-[width,height] duration-75"
+          className="self-stretch flex flex-col min-h-0 min-w-0 overflow-hidden transition-[flex-basis] duration-75"
           style={{
             order: videoPlacement === 'left' ? 3 : 1,
-            width:
-              isPreviewActive && !isFullScreenVideo && !(isMobilePortrait && videoLayoutOrientation === 'vertical')
-                ? `${100 - videoSplitPercent}%`
-                : '100%',
-            height:
-              isPreviewActive && !isFullScreenVideo && isMobilePortrait && videoLayoutOrientation === 'vertical'
-                ? `${100 - videoSplitPercent}%`
-                : '100%',
-            flex:
-              isPreviewActive && !isFullScreenVideo
-                ? `0 0 ${100 - videoSplitPercent}%`
-                : '1 1 100%',
+            flex: isPreviewActive && !isFullScreenVideo ? '1 1 0%' : '1 1 100%',
           }}
         >
           <DocumentCanvas
@@ -2349,9 +2338,9 @@ export default function WordChatApp() {
             onDoubleClick={() => setVideoSplitPercent(35)}
             title={`Drag to resize video frame (Chat: ${100 - videoSplitPercent}% | Video: ${videoSplitPercent}%) • Double click to reset to 35%`}
             style={{ order: 2 }}
-            className={`shrink-0 z-30 transition-colors select-none flex items-center justify-center group ${
+            className={`shrink-0 z-30 touch-none transition-colors select-none flex items-center justify-center group ${
               isMobilePortrait && videoLayoutOrientation === 'vertical'
-                ? 'w-full h-2 cursor-row-resize border-y border-[#c8c6c4] dark:border-[#3e3e42] bg-[#e1dfdd] hover:bg-[#185abd] dark:bg-[#2b2b2b] dark:hover:bg-[#0078d4]'
+                ? 'w-full h-2.5 cursor-row-resize border-y border-[#c8c6c4] dark:border-[#3e3e42] bg-[#e1dfdd] hover:bg-[#185abd] dark:bg-[#2b2b2b] dark:hover:bg-[#0078d4]'
                 : 'w-2 h-full cursor-col-resize border-x border-[#c8c6c4] dark:border-[#3e3e42] bg-[#e1dfdd] hover:bg-[#185abd] dark:bg-[#2b2b2b] dark:hover:bg-[#0078d4]'
             } ${isDraggingSplitter ? 'bg-[#185abd] dark:bg-[#0078d4]' : ''}`}
           >
@@ -2371,19 +2360,15 @@ export default function WordChatApp() {
           <div
             style={{
               order: videoPlacement === 'left' ? 1 : 3,
-              width:
-                !isFullScreenVideo && !(isMobilePortrait && videoLayoutOrientation === 'vertical')
-                  ? `${videoSplitPercent}%`
-                  : '100%',
-              height:
-                !isFullScreenVideo && isMobilePortrait && videoLayoutOrientation === 'vertical'
-                  ? `${videoSplitPercent}%`
-                  : '100%',
               flex: !isFullScreenVideo
                 ? `0 0 ${videoSplitPercent}%`
                 : '1 1 100%',
             }}
-            className={isFullScreenVideo ? 'contents' : 'h-full min-w-0 min-h-0 flex flex-col'}
+            className={
+              isFullScreenVideo
+                ? 'contents'
+                : 'self-stretch min-w-0 min-h-0 flex flex-col overflow-hidden'
+            }
           >
             <VideoPreviewModal
               isOpen={isPreviewActive}

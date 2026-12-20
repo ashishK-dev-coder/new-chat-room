@@ -4,8 +4,8 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
   X,
   Eye,
-  Camera,
-  RefreshCw,
+  Video,
+  VideoOff,
   PhoneOff,
   Shield,
   Maximize2,
@@ -21,7 +21,6 @@ import {
   Rows,
 } from 'lucide-react';
 import { WebRTCSignal } from '@/lib/chatStore';
-import { isPanicKeyEvent } from '@/lib/panicUtils';
 
 interface VideoPreviewModalProps {
   isOpen: boolean;
@@ -91,9 +90,14 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
   }, []);
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [cameraNotice, setCameraNotice] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const facingModeRef = useRef<'user' | 'environment'>('user');
   const [isLocalMirrored, setIsLocalMirrored] = useState<boolean>(true); // Front camera starts mirrored, back camera starts unmirrored
   const [isRemoteMirrored, setIsRemoteMirrored] = useState<boolean>(false);
+  const [isCameraOff, setIsCameraOff] = useState<boolean>(false);
+  const isCameraOffRef = useRef<boolean>(false);
+  const [peerCameraOff, setPeerCameraOff] = useState<boolean>(false);
   const [internalFullScreen, setInternalFullScreen] = useState<boolean>(false);
 
   const isFullScreen = typeof isFullScreenProp === 'boolean' ? isFullScreenProp : internalFullScreen;
@@ -109,11 +113,16 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const videoSenderRef = useRef<RTCRtpSender | null>(null);
   const isCleaningUpRef = useRef<boolean>(false);
+  const isSwitchingCameraRef = useRef<boolean>(false);
   const iceCandidatesQueueRef = useRef<RTCIceCandidateInit[]>([]);
+  const pendingRawSignalsRef = useRef<WebRTCSignal[]>([]);
   const hasCreatedOfferRef = useRef<boolean>(false);
   const hasAnsweredRef = useRef<boolean>(false);
+  const lastRemoteOfferSdpRef = useRef<string | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const cameraNoticeTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
   const sendSignalRef = useRef(sendSignal);
   const onCloseRef = useRef(onClose);
@@ -152,12 +161,24 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
     onPanicCutAndWipeRef.current = onPanicCutAndWipe;
   });
 
+  const showCameraNotice = useCallback((msg: string) => {
+    setCameraNotice(msg);
+    if (cameraNoticeTimeoutRef.current) clearTimeout(cameraNoticeTimeoutRef.current);
+    cameraNoticeTimeoutRef.current = setTimeout(() => {
+      setCameraNotice(null);
+    }, 3500);
+  }, []);
+
   // Safely stop all hardware camera tracks and close connection
   const stopAllMedia = useCallback(() => {
     if (isCleaningUpRef.current) return;
     isCleaningUpRef.current = true;
 
     releaseWakeLock();
+    if (cameraNoticeTimeoutRef.current) {
+      clearTimeout(cameraNoticeTimeoutRef.current);
+      cameraNoticeTimeoutRef.current = null;
+    }
 
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => {
@@ -190,6 +211,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       }
       pcRef.current = null;
     }
+    videoSenderRef.current = null;
   }, [releaseWakeLock]);
 
   const handleEndPreview = useCallback(() => {
@@ -209,50 +231,103 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
     }
   }, [handleEndPreview]);
 
-  // Start local camera (supports all mobile and laptop cameras with universal fallback)
-  const startCamera = useCallback(async (mode: 'user' | 'environment'): Promise<MediaStream | null> => {
-    try {
-      if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach((t) => t.stop());
-      }
-
-      let stream: MediaStream | null = null;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: 640, max: 1280 },
-            height: { ideal: 480, max: 720 },
-            frameRate: { ideal: 24, max: 30 },
-            facingMode: { ideal: mode },
-          },
-          audio: false, // NO sound or microphone
-        });
-      } catch {
-        // Universal fallback: handles cameras that reject resolution or framerate constraints
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: true,
-          audio: false,
-        });
-      }
-
-      localStreamRef.current = stream;
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = stream;
-        localVideoRef.current.muted = true;
-        localVideoRef.current.playsInline = true;
-        localVideoRef.current.play().catch(() => {});
-      }
-      return stream;
-    } catch (err) {
-      console.error('Camera access error:', err);
-      setErrorMessage('Could not access camera. Please allow camera permission.');
-      setStatus('error');
-      return null;
+  // Stop local hardware camera tracks cleanly (turns off hardware camera LED)
+  const stopLocalCameraTracks = useCallback(() => {
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+      localStreamRef.current = null;
     }
-  }, [setStatus]);
+    if (localVideoRef.current) {
+      localVideoRef.current.pause();
+      localVideoRef.current.srcObject = null;
+    }
+  }, []);
+
+  // Start local camera (supports mobile front/back switching + desktop universal fallback)
+  const startCamera = useCallback(
+    async (mode: 'user' | 'environment', suppressFatalError = false): Promise<MediaStream | null> => {
+      try {
+        // Must stop old tracks before acquiring opposite lens on Android Chrome hardware
+        stopLocalCameraTracks();
+
+        let stream: MediaStream | null = null;
+        try {
+          // Try exact facingMode first for reliable mobile front<->back switching
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              width: { ideal: 640, max: 1280 },
+              height: { ideal: 480, max: 720 },
+              frameRate: { ideal: 24, max: 30 },
+              facingMode: { exact: mode },
+            },
+            audio: false,
+          });
+        } catch {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                width: { ideal: 640, max: 1280 },
+                height: { ideal: 480, max: 720 },
+                frameRate: { ideal: 24, max: 30 },
+                facingMode: { ideal: mode },
+              },
+              audio: false,
+            });
+          } catch {
+            // Universal fallback: handles desktop/single-camera devices
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: true,
+              audio: false,
+            });
+          }
+        }
+
+        localStreamRef.current = stream;
+        if (localVideoRef.current) {
+          localVideoRef.current.srcObject = stream;
+          localVideoRef.current.muted = true;
+          localVideoRef.current.playsInline = true;
+          localVideoRef.current.play().catch(() => {});
+        }
+        setErrorMessage(null);
+        return stream;
+      } catch (err) {
+        console.error('Camera access error:', err);
+        if (!suppressFatalError) {
+          setErrorMessage('Camera unavailable — viewing collaborator stream only.');
+        }
+        return null;
+      }
+    },
+    [stopLocalCameraTracks]
+  );
+
+  // Get active video RTCRtpSender even if its track is currently null (camera switched off)
+  const getVideoSender = useCallback((): RTCRtpSender | null => {
+    if (videoSenderRef.current) return videoSenderRef.current;
+    const pc = pcRef.current;
+    if (!pc) return null;
+    const byTrack = pc.getSenders().find((s) => s.track?.kind === 'video');
+    if (byTrack) {
+      videoSenderRef.current = byTrack;
+      return byTrack;
+    }
+    const byTransceiver = pc.getTransceivers().find((t) => t.receiver?.track?.kind === 'video')?.sender;
+    if (byTransceiver) {
+      videoSenderRef.current = byTransceiver;
+      return byTransceiver;
+    }
+    return pc.getSenders()[0] || null;
+  }, []);
 
   // Initialize WebRTC Peer Connection with auto-recovery
-  const initPeerConnection = useCallback((stream: MediaStream) => {
+  const initPeerConnection = useCallback((stream: MediaStream | null) => {
     if (pcRef.current) {
       try {
         pcRef.current.close();
@@ -263,11 +338,20 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
     pcRef.current = pc;
+    videoSenderRef.current = null;
 
-    // Add local video track
-    stream.getVideoTracks().forEach((track) => {
-      pc.addTrack(track, stream);
-    });
+    if (stream && stream.getVideoTracks().length > 0) {
+      stream.getVideoTracks().forEach((track) => {
+        const sender = pc.addTrack(track, stream);
+        if (!videoSenderRef.current) {
+          videoSenderRef.current = sender;
+        }
+      });
+    } else {
+      // No local camera stream at startup (e.g. denied/unavailable): add sendrecv transceiver so peer video works & camera can turn on later
+      const transceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
+      videoSenderRef.current = transceiver.sender;
+    }
 
     // Handle remote track with robust fallback
     pc.ontrack = (event) => {
@@ -306,7 +390,6 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       if (state === 'connected' || state === 'completed') {
         setStatus('connected');
       } else if (state === 'disconnected') {
-        // Temporary network hiccup: auto-kick video element to resume playing
         if (remoteVideoRef.current) {
           remoteVideoRef.current.play().catch(() => {});
         }
@@ -325,9 +408,26 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
 
   // Direct signal processor
   const processSignal = useCallback(async (sig: WebRTCSignal) => {
-    const pc = pcRef.current;
-    if (!pc) return;
     const { type, data } = sig;
+
+    if (type === 'preview-decline' || type === 'preview-end') {
+      stopAllMedia();
+      onCloseRef.current();
+      return;
+    }
+
+    if (type === 'preview-camera-state') {
+      const cameraOff = Boolean((data as { cameraOff?: boolean })?.cameraOff);
+      setPeerCameraOff(cameraOff);
+      return;
+    }
+
+    const pc = pcRef.current;
+    if (!pc) {
+      // Buffer handshake signals arriving while getUserMedia permission prompt is open
+      pendingRawSignalsRef.current.push(sig);
+      return;
+    }
 
     try {
       if (type === 'preview-accept') {
@@ -342,18 +442,24 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
             });
             await pc.setLocalDescription(offer);
             await sendSignalRef.current('offer', offer);
+            if (isCameraOffRef.current) {
+              sendSignalRef.current('preview-camera-state', { cameraOff: true }).catch(() => {});
+            }
           } else if (pc.signalingState === 'have-local-offer' && pc.localDescription) {
-            // Re-send existing offer so answerer is guaranteed to receive it
             await sendSignalRef.current('offer', pc.localDescription);
           }
         }
       } else if (type === 'offer') {
-        // Peer sent offer: set remote description and create answer
+        // Peer sent offer (or ICE restart offer): set remote description and create answer
         if (!isInitiatorRef.current) {
-          if (pc.signalingState === 'stable' && !hasAnsweredRef.current) {
+          const sessionDescInit = data as RTCSessionDescriptionInit;
+          const isNewOffer = Boolean(sessionDescInit?.sdp && sessionDescInit.sdp !== lastRemoteOfferSdpRef.current);
+
+          if ((pc.signalingState === 'stable' && !hasAnsweredRef.current) || isNewOffer) {
             hasAnsweredRef.current = true;
+            lastRemoteOfferSdpRef.current = sessionDescInit?.sdp || null;
             setStatus('connecting');
-            const sessionDesc = new RTCSessionDescription(data as RTCSessionDescriptionInit);
+            const sessionDesc = new RTCSessionDescription(sessionDescInit);
             await pc.setRemoteDescription(sessionDesc);
 
             // Drain queued ICE candidates
@@ -367,8 +473,10 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             await sendSignalRef.current('answer', answer);
+            if (isCameraOffRef.current) {
+              sendSignalRef.current('preview-camera-state', { cameraOff: true }).catch(() => {});
+            }
           } else if (hasAnsweredRef.current && pc.localDescription) {
-            // Re-send existing answer so initiator is guaranteed to receive it
             await sendSignalRef.current('answer', pc.localDescription);
           }
         }
@@ -378,7 +486,6 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
           const sessionDesc = new RTCSessionDescription(data as RTCSessionDescriptionInit);
           await pc.setRemoteDescription(sessionDesc);
 
-          // Drain queued ICE candidates
           while (iceCandidatesQueueRef.current.length > 0) {
             const cand = iceCandidatesQueueRef.current.shift();
             if (cand) {
@@ -395,9 +502,6 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
             iceCandidatesQueueRef.current.push(candInit);
           }
         }
-      } else if (type === 'preview-decline' || type === 'preview-end') {
-        stopAllMedia();
-        onCloseRef.current();
       }
     } catch (err) {
       console.error('Error processing WebRTC signal:', err);
@@ -427,9 +531,21 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
     if (!isOpen) return;
 
     isCleaningUpRef.current = false;
+    isSwitchingCameraRef.current = false;
     hasCreatedOfferRef.current = false;
     hasAnsweredRef.current = false;
+    lastRemoteOfferSdpRef.current = null;
     iceCandidatesQueueRef.current = [];
+    pendingRawSignalsRef.current = [];
+    isCameraOffRef.current = false;
+    setIsCameraOff(false);
+    setPeerCameraOff(false);
+    setErrorMessage(null);
+    setCameraNotice(null);
+    facingModeRef.current = 'user';
+    setFacingMode('user');
+    setIsLocalMirrored(true);
+    setIsRemoteMirrored(false);
 
     let isMounted = true;
     let inviteInterval: NodeJS.Timeout | null = null;
@@ -447,24 +563,15 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       const videoEl = remoteVideoRef.current;
       if (!videoEl) return;
 
-      // 1. If video paused unexpectedly (due to browser throttle or sleep), resume it
       if (videoEl.paused) {
         videoEl.play().catch(() => {});
       }
 
-      // 2. Check if video playback is frozen on the same timestamp
       if (videoEl.currentTime > 0) {
         if (videoEl.currentTime === lastVideoTime) {
           stuckCount++;
-          // Stuck for > 5 seconds: force kick video playback
           if (stuckCount >= 2) {
             videoEl.play().catch(() => {});
-            if (pcRef.current) {
-              const sender = pcRef.current.getSenders().find((s) => s.track?.kind === 'video');
-              if (sender?.track) {
-                sender.track.enabled = true;
-              }
-            }
           }
         } else {
           lastVideoTime = videoEl.currentTime;
@@ -481,16 +588,34 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
     });
 
     const setup = async () => {
-      const stream = await startCameraRef.current(facingMode);
-      if (!stream || !isMounted) return;
+      const stream = await startCameraRef.current('user');
+      if (!isMounted) {
+        if (stream) {
+          stream.getTracks().forEach((t) => t.stop());
+        }
+        return;
+      }
 
-      const pc = initPeerConnectionRef.current(stream);
+      // If camera permission was denied or no camera available, keep call alive in Camera Off mode
+      if (!stream) {
+        isCameraOffRef.current = true;
+        setIsCameraOff(true);
+      }
+
+      initPeerConnectionRef.current(stream);
+
+      // Process any signals that arrived while awaiting camera permission
+      while (pendingRawSignalsRef.current.length > 0 && isMounted) {
+        const queuedSig = pendingRawSignalsRef.current.shift();
+        if (queuedSig) {
+          await processSignalRef.current(queuedSig);
+        }
+      }
 
       if (isInitiatorRef.current) {
         setStatus('requesting');
         await sendSignalRef.current('preview-invite');
 
-        // Re-send preview-invite every 2.5s (up to 12 times = 30s) while waiting for peer response
         let retries = 0;
         inviteInterval = setInterval(() => {
           if (!isMounted || retries >= 12 || statusRef.current !== 'requesting') {
@@ -504,7 +629,6 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
         setStatus('connecting');
         await sendSignalRef.current('preview-accept');
 
-        // Re-send preview-accept every 1.5s while waiting for offer so offerer never misses it
         let acceptRetries = 0;
         acceptInterval = setInterval(() => {
           if (!isMounted || acceptRetries >= 10 || statusRef.current === 'connected' || hasAnsweredRef.current) {
@@ -515,115 +639,104 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
           sendSignalRef.current('preview-accept').catch(() => {});
         }, 1500);
       }
-
-      // Flush any queued ICE candidates if remote desc ready
-      if (pc.remoteDescription) {
-        while (iceCandidatesQueueRef.current.length > 0) {
-          const candidate = iceCandidatesQueueRef.current.shift();
-          if (candidate) {
-            pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
-          }
-        }
-      }
     };
 
     setup();
 
-    // Panic key handler: Mobile Volume buttons, Power, Android Back, Headset, Windows, Ctrl, Fn, Alt, Esc
-    const handlePanic = (e: KeyboardEvent) => {
-      if (isPanicKeyEvent(e)) {
-        e.preventDefault();
-        e.stopPropagation();
-        handleEndPreview();
-        if (onPanicCutAndWipeRef.current) {
-          onPanicCutAndWipeRef.current();
-        }
-      }
-    };
-
-    // Mobile Screen Lock & Background Panic Interceptor (Screen off / sleep / tab hidden)
-    const handleVisibilityChange = () => {
-      if (document.hidden || document.visibilityState === 'hidden') {
-        handleEndPreview();
-        if (onPanicCutAndWipeRef.current) {
-          onPanicCutAndWipeRef.current();
-        }
-      }
-    };
-
-    const handlePageHide = () => {
-      handleEndPreview();
-      if (onPanicCutAndWipeRef.current) {
-        onPanicCutAndWipeRef.current();
-      }
-    };
-
-    // MediaSession hardware call / bluetooth headset button interceptor
-    const mediaActions: MediaSessionAction[] = [
-      'hangup' as MediaSessionAction,
-      'stop',
-      'pause',
-    ];
-    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-      const onMediaPanic = () => {
-        handleEndPreview();
-        if (onPanicCutAndWipeRef.current) {
-          onPanicCutAndWipeRef.current();
-        }
-      };
-      mediaActions.forEach((act) => {
-        try {
-          navigator.mediaSession.setActionHandler(act, onMediaPanic);
-        } catch {}
-      });
-    }
-
-    window.addEventListener('keydown', handlePanic, true);
-    window.addEventListener('keyup', handlePanic, true);
-    document.addEventListener('visibilitychange', handleVisibilityChange, true);
-    window.addEventListener('pagehide', handlePageHide, true);
-
     return () => {
       isMounted = false;
-      if (inviteInterval) {
-        clearInterval(inviteInterval);
-      }
-      if (acceptInterval) {
-        clearInterval(acceptInterval);
-      }
+      if (inviteInterval) clearInterval(inviteInterval);
+      if (acceptInterval) clearInterval(acceptInterval);
       clearInterval(watchdogInterval);
       unregisterListener();
-      window.removeEventListener('keydown', handlePanic, true);
-      window.removeEventListener('keyup', handlePanic, true);
-      document.removeEventListener('visibilitychange', handleVisibilityChange, true);
-      window.removeEventListener('pagehide', handlePageHide, true);
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-        mediaActions.forEach((act) => {
-          try {
-            navigator.mediaSession.setActionHandler(act, null);
-          } catch {}
-        });
-      }
       stopAllMediaRef.current();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]); // STABLE: strictly depends only on isOpen!
 
-  // Flip mobile camera (front vs back) using seamless replaceTrack without renegotiation
-  const toggleFacingMode = async () => {
-    const nextMode = facingMode === 'user' ? 'environment' : 'user';
-    setFacingMode(nextMode);
-    // Back camera should NEVER be mirrored! Front camera mirrors by default
-    setIsLocalMirrored(nextMode === 'user');
-    const newStream = await startCamera(nextMode);
-    if (newStream && pcRef.current) {
-      const newTrack = newStream.getVideoTracks()[0];
-      const sender = pcRef.current.getSenders().find((s) => s.track?.kind === 'video');
-      if (sender && newTrack) {
-        await sender.replaceTrack(newTrack).catch(() => {});
+  // Switch Off / Switch On Local Camera without ending the call or dropping WebRTC peer connection
+  const toggleCamera = useCallback(async () => {
+    if (isSwitchingCameraRef.current) return;
+    isSwitchingCameraRef.current = true;
+
+    try {
+      const sender = getVideoSender();
+
+      if (!isCameraOffRef.current) {
+        // Switch OFF camera: stop hardware camera tracks (turns off camera LED) and clear outgoing track
+        isCameraOffRef.current = true;
+        setIsCameraOff(true);
+        stopLocalCameraTracks();
+        if (sender) {
+          await sender.replaceTrack(null).catch(() => {});
+        }
+        sendSignalRef.current('preview-camera-state', { cameraOff: true }).catch(() => {});
+      } else {
+        // Switch ON camera: re-acquire current facingMode lens and attach seamlessly via replaceTrack
+        const newStream = await startCamera(facingModeRef.current, true);
+        if (newStream && newStream.getVideoTracks().length > 0) {
+          const newTrack = newStream.getVideoTracks()[0];
+          isCameraOffRef.current = false;
+          setIsCameraOff(false);
+          if (sender) {
+            await sender.replaceTrack(newTrack).catch(() => {});
+          }
+          sendSignalRef.current('preview-camera-state', { cameraOff: false }).catch(() => {});
+        } else {
+          isCameraOffRef.current = true;
+          setIsCameraOff(true);
+          showCameraNotice('Could not start camera. Check camera permission.');
+        }
       }
+    } finally {
+      isSwitchingCameraRef.current = false;
     }
-  };
+  }, [getVideoSender, showCameraNotice, startCamera, stopLocalCameraTracks]);
+
+  // Flip mobile camera (front vs back) using seamless replaceTrack without renegotiation
+  const toggleFacingMode = useCallback(async () => {
+    if (isSwitchingCameraRef.current) return;
+    isSwitchingCameraRef.current = true;
+
+    const prevMode = facingModeRef.current;
+    const nextMode = prevMode === 'user' ? 'environment' : 'user';
+
+    try {
+      facingModeRef.current = nextMode;
+      setFacingMode(nextMode);
+      // Back camera should NEVER be mirrored! Front camera mirrors by default
+      setIsLocalMirrored(nextMode === 'user');
+
+      const newStream = await startCamera(nextMode, true);
+      if (newStream && newStream.getVideoTracks().length > 0) {
+        const newTrack = newStream.getVideoTracks()[0];
+        const sender = getVideoSender();
+        if (sender) {
+          await sender.replaceTrack(newTrack).catch(() => {});
+        }
+        if (isCameraOffRef.current) {
+          isCameraOffRef.current = false;
+          setIsCameraOff(false);
+          sendSignalRef.current('preview-camera-state', { cameraOff: false }).catch(() => {});
+        }
+      } else {
+        // Restore previous facing mode state if device doesn't have a second camera or failed
+        facingModeRef.current = prevMode;
+        setFacingMode(prevMode);
+        setIsLocalMirrored(prevMode === 'user');
+        if (!isCameraOffRef.current) {
+          const fallbackStream = await startCamera(prevMode, true);
+          if (fallbackStream && fallbackStream.getVideoTracks().length > 0) {
+            const sender = getVideoSender();
+            await sender?.replaceTrack(fallbackStream.getVideoTracks()[0]).catch(() => {});
+          }
+        }
+        showCameraNotice('Secondary camera not available on this device.');
+      }
+    } finally {
+      isSwitchingCameraRef.current = false;
+    }
+  }, [getVideoSender, showCameraNotice, startCamera]);
 
   if (!isOpen) return null;
 
@@ -648,15 +761,16 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
         }
       >
         {/* Office Title Bar */}
-        <div className="bg-[#185abd] text-white px-2.5 sm:px-3 py-1.5 sm:py-2 flex items-center justify-between shrink-0 shadow-sm gap-1 select-none">
+        <div className="bg-[#185abd] text-white px-2 sm:px-3 py-1.5 flex items-center justify-between shrink-0 shadow-sm gap-1 select-none min-w-0">
           {/* Left: Office Word Logo & Stealth Title */}
-          <div className="flex items-center space-x-2 min-w-0 shrink">
+          <div className="flex items-center space-x-1.5 sm:space-x-2 min-w-0 shrink">
             <div className="w-5 h-5 bg-white/20 rounded flex items-center justify-center font-bold text-xs shrink-0">
               W
             </div>
             <div className="flex items-center space-x-1.5 truncate">
-              <span className="font-semibold text-xs truncate">
-                Optical Scanner
+              <span className="font-semibold text-[11px] sm:text-xs truncate">
+                <span className="sm:hidden">Scanner</span>
+                <span className="hidden sm:inline">Optical Scanner</span>
               </span>
               <span
                 className={`w-2 h-2 rounded-full shrink-0 ${
@@ -669,20 +783,20 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
 
           {/* Center: Frame Size Controls & Placement Controls (when docked) */}
           {!isFullScreen && (
-            <div className="flex items-center space-x-1 shrink-0 text-white/90">
+            <div className="flex items-center space-x-0.5 sm:space-x-1 shrink-0 text-white/90">
               {/* Decrease frame size (-) */}
               <button
                 type="button"
                 onClick={() => onSetSplitPercent && splitPercent && onSetSplitPercent(Math.max(25, splitPercent - 5))}
                 disabled={splitPercent !== undefined && splitPercent <= 25}
                 title="Decrease Video Frame Size (-5%)"
-                className="w-6 h-6 flex items-center justify-center bg-white/10 hover:bg-white/25 active:bg-white/35 disabled:opacity-40 disabled:cursor-not-allowed rounded text-xs font-bold cursor-pointer transition"
+                className="w-5 h-5 sm:w-6 sm:h-6 flex items-center justify-center bg-white/10 hover:bg-white/25 active:bg-white/35 disabled:opacity-40 disabled:cursor-not-allowed rounded text-xs font-bold cursor-pointer transition"
               >
                 <Minus className="w-3 h-3" />
               </button>
 
               {/* Current size indicator */}
-              <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 bg-black/30 rounded border border-white/20 min-w-[34px] text-center">
+              <span className="text-[9.5px] sm:text-[10px] font-mono font-semibold px-1 sm:px-1.5 py-0.5 bg-black/30 rounded border border-white/20 min-w-[30px] sm:min-w-[34px] text-center">
                 {splitPercent || 35}%
               </span>
 
@@ -692,7 +806,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
                 onClick={() => onSetSplitPercent && splitPercent && onSetSplitPercent(Math.min(50, splitPercent + 5))}
                 disabled={splitPercent !== undefined && splitPercent >= 50}
                 title="Increase Video Frame Size (+5%)"
-                className="w-6 h-6 flex items-center justify-center bg-white/10 hover:bg-white/25 active:bg-white/35 disabled:opacity-40 disabled:cursor-not-allowed rounded text-xs font-bold cursor-pointer transition"
+                className="w-5 h-5 sm:w-6 sm:h-6 flex items-center justify-center bg-white/10 hover:bg-white/25 active:bg-white/35 disabled:opacity-40 disabled:cursor-not-allowed rounded text-xs font-bold cursor-pointer transition"
               >
                 <Plus className="w-3 h-3" />
               </button>
@@ -726,14 +840,14 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
                       ? `Swap Position (Current: ${dockSide === 'left' ? 'Top' : 'Bottom'})`
                       : `Swap Placement (Current: ${dockSide === 'left' ? 'Left' : 'Right'} side)`
                   }
-                  className="ml-1 px-1.5 py-1 bg-white/15 hover:bg-white/30 active:bg-white/40 rounded text-[10px] font-medium flex items-center space-x-1 cursor-pointer transition border border-white/20"
+                  className="ml-0.5 sm:ml-1 px-1.5 py-1 bg-white/15 hover:bg-white/30 active:bg-white/40 rounded text-[10px] font-medium flex items-center space-x-1 cursor-pointer transition border border-white/20"
                 >
                   {isMobilePortrait && layoutOrientation === 'vertical' ? (
                     <ArrowUpDown className="w-3 h-3" />
                   ) : (
                     <ArrowLeftRight className="w-3 h-3" />
                   )}
-                  <span className="hidden sm:inline text-[10px]">
+                  <span className="hidden md:inline text-[10px]">
                     {dockSide === 'left' ? 'To Right' : 'To Left'}
                   </span>
                 </button>
@@ -758,7 +872,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
           )}
 
           {/* Right: Window Controls */}
-          <div className="flex items-center space-x-1 shrink-0">
+          <div className="flex items-center space-x-0.5 sm:space-x-1 shrink-0">
             {/* Reset Scanner (Emergency Panic Wipe) */}
             <button
               type="button"
@@ -767,7 +881,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
               className="px-1.5 sm:px-2 py-0.5 bg-red-600/90 hover:bg-red-700 active:bg-red-800 text-white rounded text-[10px] sm:text-[11px] font-bold flex items-center space-x-1 transition shadow-xs cursor-pointer border border-red-400/40"
             >
               <AlertTriangle className="w-3 h-3" />
-              <span className="hidden sm:inline">Reset Scanner</span>
+              <span className="hidden md:inline">Reset Scanner</span>
             </button>
 
             {/* Fullscreen / Dock toggle */}
@@ -796,8 +910,8 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
           </div>
         </div>
 
-        {/* Video Canvas Container */}
-        <div className="relative flex-1 bg-black min-h-[200px] flex items-center justify-center overflow-hidden">
+        {/* Video Canvas Container (min-h-0 guarantees footer toolbar is NEVER clipped on mobile!) */}
+        <div className="relative flex-1 min-h-0 bg-black flex items-center justify-center overflow-hidden">
           {/* Main Remote Video feed (The other author) */}
           <video
             ref={remoteVideoRef}
@@ -808,14 +922,29 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
             onStalled={() => remoteVideoRef.current?.play().catch(() => {})}
             className={`w-full h-full object-cover transition-all duration-300 ${
               isRemoteMirrored ? 'scale-x-[-1]' : 'scale-x-100'
-            } ${status === 'connected' ? 'opacity-100' : 'opacity-0'}`}
+            } ${status === 'connected' && !peerCameraOff ? 'opacity-100' : 'opacity-0'}`}
           />
+
+          {/* Remote Peer Camera Turned Off Overlay */}
+          {status === 'connected' && peerCameraOff && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center text-white/90 p-3 text-center space-y-2 z-10 bg-neutral-950/95">
+              <div className="w-10 sm:w-12 h-10 sm:h-12 rounded-full bg-white/10 border border-white/20 flex items-center justify-center text-white/75">
+                <VideoOff className="w-5 sm:w-6 h-5 sm:h-6" />
+              </div>
+              <div className="space-y-0.5">
+                <p className="text-xs sm:text-sm font-semibold">Collaborator camera is off</p>
+                <p className="text-[10px] sm:text-[11px] text-white/55">
+                  Session remains active &bull; Continue reading &amp; chatting
+                </p>
+              </div>
+            </div>
+          )}
 
           {/* Fallback / Loading Status Overlay */}
           {status !== 'connected' && (
             <div className="absolute inset-0 flex flex-col items-center justify-center text-white/90 p-3 sm:p-4 text-center space-y-2 sm:space-y-3 z-10 bg-black/80">
-              <div className="w-10 sm:w-12 h-10 sm:h-12 rounded-full bg-[#185abd]/30 border border-[#185abd] flex items-center justify-center text-blue-300 animate-pulse">
-                <Eye className="w-5 sm:w-6 h-5 sm:h-6" />
+              <div className="w-9 sm:w-12 h-9 sm:h-12 rounded-full bg-[#185abd]/30 border border-[#185abd] flex items-center justify-center text-blue-300 animate-pulse">
+                <Eye className="w-4 sm:w-6 h-4 sm:h-6" />
               </div>
               <div className="space-y-1">
                 <p className="text-xs sm:text-sm font-semibold tracking-wide">
@@ -828,13 +957,13 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
                     : 'Scanner session closed'}
                 </p>
                 <p className="text-[10px] sm:text-[11px] text-white/60">
-                  Optical document inspection stream &bull; Muted &bull; Secure peer-to-peer
+                  Optical document inspection stream &bull; Muted &bull; Secure P2P
                 </p>
               </div>
 
               {status === 'requesting' && (
-                <div className="pt-1">
-                  <span className="text-[9.5px] sm:text-[10px] bg-white/10 px-2 py-1 rounded text-white/80 animate-pulse">
+                <div className="pt-0.5">
+                  <span className="text-[9.5px] sm:text-[10px] bg-white/10 px-2 py-0.5 rounded text-white/80 animate-pulse">
                     Scan request sent to collaborator
                   </span>
                 </div>
@@ -842,82 +971,141 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
             </div>
           )}
 
+          {/* Temporary Camera Switch Notice Banner */}
+          {cameraNotice && (
+            <div className="absolute bottom-2.5 right-2.5 z-30 bg-amber-600/95 text-white text-[10px] font-medium px-2.5 py-1 rounded-md shadow-lg border border-amber-400/50 max-w-[220px] text-center">
+              {cameraNotice}
+            </div>
+          )}
+
           {/* Picture-in-Picture Local Video (Self) in Corner */}
-          <div className="absolute top-2.5 right-2.5 w-20 sm:w-28 h-26 sm:h-36 rounded-xl overflow-hidden border border-white/30 shadow-lg z-20 bg-black/80 group">
-            <video
-              ref={localVideoRef}
-              autoPlay
-              playsInline
-              muted
-              className={`w-full h-full object-cover transition-transform duration-200 ${
-                isLocalMirrored ? 'scale-x-[-1]' : 'scale-x-100'
-              }`}
-            />
-            {/* Quick mirror toggle button in PiP corner */}
-            <div className="absolute top-1 right-1 opacity-90 sm:opacity-0 group-hover:opacity-100 transition-opacity">
+          <div className="absolute top-2 right-2 w-16 h-20 sm:w-24 sm:h-32 md:w-28 md:h-36 rounded-xl overflow-hidden border border-white/30 shadow-lg z-20 bg-neutral-900 group flex items-center justify-center">
+            {isCameraOff ? (
               <button
                 type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setIsLocalMirrored((prev) => !prev);
-                }}
-                title={isLocalMirrored ? 'Disable Mirror (Normal View)' : 'Enable Mirror View'}
-                className="p-1 bg-black/70 hover:bg-black text-white rounded-md text-[9px] cursor-pointer shadow-xs border border-white/20"
+                onClick={toggleCamera}
+                title="Camera is off — Tap to switch camera ON"
+                className="w-full h-full flex flex-col items-center justify-center space-y-1 bg-neutral-900/95 hover:bg-neutral-800 text-white/80 cursor-pointer p-1 transition"
               >
-                <FlipHorizontal className="w-3 h-3" />
+                <VideoOff className="w-4 h-4 sm:w-5 sm:h-5 text-red-400" />
+                <span className="text-[8.5px] sm:text-[10px] font-semibold text-red-300 leading-tight text-center">
+                  Cam Off
+                </span>
+                <span className="text-[7px] sm:text-[8px] text-white/50 hidden sm:inline">
+                  Tap to enable
+                </span>
               </button>
-            </div>
-            <div className="absolute bottom-1 left-1.5 right-1.5 flex items-center justify-between text-[8px] font-semibold text-white/90 bg-black/60 px-1 py-0.5 rounded select-none">
-              <span className="truncate">Local</span>
-              <span className="text-[7.5px] text-emerald-300 font-mono">
-                {facingMode === 'environment' ? 'Back' : 'Front'}
-              </span>
-            </div>
+            ) : (
+              <>
+                <video
+                  ref={localVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className={`w-full h-full object-cover transition-transform duration-200 ${
+                    isLocalMirrored ? 'scale-x-[-1]' : 'scale-x-100'
+                  }`}
+                />
+                {/* Quick Flip Camera + Mirror overlay buttons in PiP corner (always visible on mobile touchscreens) */}
+                <div className="absolute top-1 right-1 flex items-center space-x-1 opacity-95 sm:opacity-0 group-hover:opacity-100 transition-opacity">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleFacingMode();
+                    }}
+                    title={facingMode === 'user' ? 'Flip to Back Camera' : 'Flip to Front Camera'}
+                    className="p-1 bg-black/75 hover:bg-black text-white rounded-md cursor-pointer shadow-xs border border-white/25"
+                  >
+                    <SwitchCamera className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setIsLocalMirrored((prev) => !prev);
+                    }}
+                    title={isLocalMirrored ? 'Disable Mirror (Normal View)' : 'Enable Mirror View'}
+                    className="p-1 bg-black/75 hover:bg-black text-white rounded-md cursor-pointer shadow-xs border border-white/25 hidden sm:block"
+                  >
+                    <FlipHorizontal className="w-3 h-3" />
+                  </button>
+                </div>
+                <div className="absolute bottom-1 left-1 right-1 flex items-center justify-between text-[7.5px] sm:text-[8px] font-semibold text-white/90 bg-black/65 px-1 py-0.5 rounded select-none">
+                  <span className="truncate">You</span>
+                  <span className="text-[7px] sm:text-[7.5px] text-emerald-300 font-mono">
+                    {facingMode === 'environment' ? 'Back' : 'Front'}
+                  </span>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Top Left Stealth Badge */}
-          <div className="absolute top-2.5 left-2.5 flex items-center space-x-1.5 bg-black/60 backdrop-blur-xs text-white/90 px-2 py-0.5 sm:py-1 rounded text-[9.5px] sm:text-[10px] z-20">
+          <div className="absolute top-2 left-2 flex items-center space-x-1.5 bg-black/60 backdrop-blur-xs text-white/90 px-2 py-0.5 sm:py-1 rounded text-[9px] sm:text-[10px] z-20 max-w-[calc(100%-5.25rem)] truncate">
             <span
-              className={`w-2 h-2 rounded-full ${
+              className={`w-2 h-2 rounded-full shrink-0 ${
                 status === 'connected' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
               }`}
             />
-            <span className="font-medium truncate max-w-[120px] sm:max-w-none">
-              {status === 'connected' ? 'Optical Feed (Active)' : 'Standby'}
+            <span className="font-medium truncate">
+              {status === 'connected' ? 'Optical Feed' : 'Standby'}
             </span>
-            <span className="text-white/50 text-[9px] border-l border-white/20 pl-1.5">Muted</span>
+            <span className="text-white/50 text-[8.5px] border-l border-white/20 pl-1.5 shrink-0">
+              Muted
+            </span>
           </div>
 
           {/* Peer Drafting Presence Flag Overlay */}
           {peerTyping && (
-            <div className="absolute bottom-2.5 left-2.5 flex items-center space-x-2 bg-black/85 backdrop-blur-xs text-white/95 px-2.5 py-1 rounded-full text-[9.5px] sm:text-[10px] font-medium z-20 border border-emerald-500/50 shadow-lg animate-in fade-in duration-150">
+            <div className="absolute bottom-2 left-2 flex items-center space-x-2 bg-black/85 backdrop-blur-xs text-white/95 px-2.5 py-1 rounded-full text-[9.5px] sm:text-[10px] font-medium z-20 border border-emerald-500/50 shadow-lg animate-in fade-in duration-150">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
               <span className="italic">Collaborator drafting revision...</span>
             </div>
           )}
         </div>
 
-        {/* Office Footer Control Toolbar */}
+        {/* Office Footer Control Toolbar (Always visible & non-clipping on mobile & desktop split screens) */}
         <div
-          className={`px-2.5 sm:px-4 py-1.5 sm:py-2 flex items-center justify-between border-t text-xs select-none shrink-0 ${
+          className={`px-2 sm:px-3 py-1.5 border-t text-xs select-none shrink-0 flex flex-wrap items-center justify-between gap-1.5 ${
             darkMode ? 'bg-[#2b2b2b] border-[#3e3e42] text-white/80' : 'bg-[#f3f2f1] border-[#c8c6c4] text-[#323130]'
           }`}
         >
-          <div className="flex items-center space-x-1.5 text-[10px] sm:text-[11px] text-[#605e5c] dark:text-[#a19f9d] min-w-0 truncate">
+          <div className="hidden lg:flex items-center space-x-1.5 text-[11px] text-[#605e5c] dark:text-[#a19f9d] min-w-0 truncate">
             <Shield className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-            <span className="truncate hidden sm:inline">Encrypted P2P Stream &bull; Esc to close</span>
+            <span className="truncate">Encrypted P2P Stream &bull; Esc to panic</span>
           </div>
 
-          <div className="flex items-center space-x-1 sm:space-x-1.5 shrink-0">
-            {/* Camera switch for mobile / multi-camera devices */}
+          <div className="w-full lg:w-auto flex flex-wrap items-center justify-between sm:justify-end gap-1 sm:gap-1.5">
+            {/* Switch Off / On Camera Toggle */}
+            <button
+              type="button"
+              onClick={toggleCamera}
+              title={isCameraOff ? 'Switch Camera ON' : 'Switch Camera OFF (Stop Video Feed)'}
+              className={`px-2 py-1 rounded transition flex items-center space-x-1 cursor-pointer text-[10.5px] font-medium ${
+                isCameraOff
+                  ? 'bg-red-600 hover:bg-red-700 text-white shadow-xs border border-red-400/50'
+                  : 'bg-black/5 hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/15 text-[#323130] dark:text-white/90 border border-black/10 dark:border-white/10'
+              }`}
+            >
+              {isCameraOff ? (
+                <Video className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <VideoOff className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{isCameraOff ? 'Cam On' : 'Cam Off'}</span>
+            </button>
+
+            {/* Flip Camera (Front <-> Back) — Always clearly visible on mobile & desktop */}
             <button
               type="button"
               onClick={toggleFacingMode}
-              title={facingMode === 'user' ? 'Switch to Back Camera (Normal orientation)' : 'Switch to Front Camera'}
-              className="px-2 py-1 bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 rounded transition text-[#605e5c] dark:text-white/80 flex items-center space-x-1 cursor-pointer text-[10.5px]"
+              title={facingMode === 'user' ? 'Flip to Back Camera' : 'Flip to Front Camera'}
+              className="px-2 py-1 bg-black/5 hover:bg-black/10 dark:bg-white/10 dark:hover:bg-white/15 rounded transition text-[#323130] dark:text-white/90 flex items-center space-x-1 cursor-pointer text-[10.5px] font-medium border border-black/10 dark:border-white/10"
             >
-              <SwitchCamera className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline font-medium">
+              <SwitchCamera className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">Flip</span>
+              <span className="hidden sm:inline">
                 {facingMode === 'user' ? 'Front' : 'Back'}
               </span>
             </button>
@@ -933,14 +1121,14 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
                   : 'bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-[#605e5c] dark:text-white/80'
               }`}
             >
-              <FlipHorizontal className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline font-medium">
+              <FlipHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden md:inline font-medium">
                 {isLocalMirrored ? 'Mirror' : 'Normal'}
               </span>
             </button>
 
             {/* Flip Remote Video */}
-            {status === 'connected' && (
+            {status === 'connected' && !peerCameraOff && (
               <button
                 type="button"
                 onClick={() => setIsRemoteMirrored((prev) => !prev)}
@@ -951,32 +1139,33 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
                     : 'bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 text-[#605e5c] dark:text-white/80'
                 }`}
               >
-                <FlipHorizontal className="w-3.5 h-3.5 rotate-180" />
+                <FlipHorizontal className="w-3.5 h-3.5 rotate-180 shrink-0" />
                 <span className="hidden md:inline font-medium">Flip Peer</span>
               </button>
             )}
 
-            {/* End Call Only Button */}
-            <button
-              type="button"
-              onClick={handleEndPreview}
-              title="End visual preview only (keep messages & chat active)"
-              className="px-2.5 py-1 bg-neutral-600 hover:bg-neutral-700 text-white rounded text-[11px] font-medium flex items-center space-x-1 shadow-xs transition-colors cursor-pointer"
-            >
-              <PhoneOff className="w-3.5 h-3.5" />
-              <span>End Call</span>
-            </button>
+            {/* End Call & End All Actions */}
+            <div className="flex items-center space-x-1 ml-auto sm:ml-0">
+              <button
+                type="button"
+                onClick={handleEndPreview}
+                title="End visual preview only (keep messages & chat active)"
+                className="px-2 sm:px-2.5 py-1 bg-neutral-600 hover:bg-neutral-700 text-white rounded text-[10.5px] sm:text-[11px] font-medium flex items-center space-x-1 shadow-xs transition-colors cursor-pointer"
+              >
+                <PhoneOff className="w-3.5 h-3.5 shrink-0" />
+                <span>End</span>
+              </button>
 
-            {/* End All: Cut video, wipe all messages & logout */}
-            <button
-              type="button"
-              onClick={handleEndAll}
-              title="End All: Cut Video, Wipe All Messages, & Logout Immediately"
-              className="px-2.5 py-1 bg-red-600 hover:bg-red-700 active:bg-red-800 text-white rounded text-[11px] font-bold flex items-center space-x-1 shadow-md transition-all cursor-pointer border border-red-500/50"
-            >
-              <AlertTriangle className="w-3.5 h-3.5 text-white" />
-              <span>End All</span>
-            </button>
+              <button
+                type="button"
+                onClick={handleEndAll}
+                title="End All: Cut Video, Wipe All Messages, & Logout Immediately"
+                className="px-2 sm:px-2.5 py-1 bg-red-600 hover:bg-red-700 active:bg-red-800 text-white rounded text-[10.5px] sm:text-[11px] font-bold flex items-center space-x-1 shadow-md transition-all cursor-pointer border border-red-500/50"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-white shrink-0" />
+                <span>End All</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
