@@ -776,7 +776,8 @@ export interface WebRTCSignal {
   timestamp?: number;
 }
 
-// In-memory queueing for WebRTC signals to ensure zero signal loss even if SSE is reconnecting
+// In-memory queueing for WebRTC signals to ensure zero signal loss even if SSE is reconnecting.
+// Preserves critical SDP/control signals (offer, answer, invites, camera-state) so ICE candidate bursts never evict them.
 export function queuePendingSignal(roomId: string, targetAuthor: string, signal: WebRTCSignal): void {
   const room = getOrCreateRoom(roomId);
   if (!room.pendingSignals) {
@@ -784,9 +785,20 @@ export function queuePendingSignal(roomId: string, targetAuthor: string, signal:
   }
   const existing = room.pendingSignals.get(targetAuthor) || [];
   const now = Date.now();
-  const valid = existing.filter((s) => now - (s.timestamp || now) < 30000);
+  const valid = existing.filter((s) => now - (s.timestamp || now) < 45000);
   valid.push({ ...signal, timestamp: now });
-  room.pendingSignals.set(targetAuthor, valid.slice(-10));
+
+  if (valid.length > 50) {
+    const isCandidate = (s: WebRTCSignal) => s.type === 'candidate' || s.type === 'voice-candidate';
+    const critical = valid.filter((s) => !isCandidate(s));
+    const candidates = valid.filter(isCandidate).slice(-35);
+    const merged = [...critical.slice(-15), ...candidates].sort(
+      (a, b) => (a.timestamp || 0) - (b.timestamp || 0)
+    );
+    room.pendingSignals.set(targetAuthor, merged);
+  } else {
+    room.pendingSignals.set(targetAuthor, valid);
+  }
 }
 
 export function popPendingSignals(roomId: string, targetAuthor: string): WebRTCSignal[] {

@@ -98,6 +98,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
   const [isCameraOff, setIsCameraOff] = useState<boolean>(false);
   const isCameraOffRef = useRef<boolean>(false);
   const [peerCameraOff, setPeerCameraOff] = useState<boolean>(false);
+  const peerCameraOffRef = useRef<boolean>(false);
   const [internalFullScreen, setInternalFullScreen] = useState<boolean>(false);
 
   const isFullScreen = typeof isFullScreenProp === 'boolean' ? isFullScreenProp : internalFullScreen;
@@ -112,6 +113,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const videoSenderRef = useRef<RTCRtpSender | null>(null);
   const isCleaningUpRef = useRef<boolean>(false);
@@ -199,12 +201,14 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       remoteVideoRef.current.pause();
       remoteVideoRef.current.srcObject = null;
     }
+    remoteStreamRef.current = null;
 
     if (pcRef.current) {
       try {
         pcRef.current.onicecandidate = null;
         pcRef.current.ontrack = null;
         pcRef.current.oniceconnectionstatechange = null;
+        pcRef.current.onconnectionstatechange = null;
         pcRef.current.close();
       } catch {
         // ignore
@@ -249,26 +253,37 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
     }
   }, []);
 
-  // Start local camera (supports mobile front/back switching + desktop universal fallback)
+  // Start local camera (supports desktop universal webcams + mobile front/back switching)
   const startCamera = useCallback(
-    async (mode: 'user' | 'environment', suppressFatalError = false): Promise<MediaStream | null> => {
+    async (
+      mode: 'user' | 'environment',
+      suppressFatalError = false,
+      requireExact = false
+    ): Promise<MediaStream | null> => {
       try {
-        // Must stop old tracks before acquiring opposite lens on Android Chrome hardware
+        // Release previous track before opening next lens on Android Chrome hardware
         stopLocalCameraTracks();
 
         let stream: MediaStream | null = null;
-        try {
-          // Try exact facingMode first for reliable mobile front<->back switching
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              width: { ideal: 640, max: 1280 },
-              height: { ideal: 480, max: 720 },
-              frameRate: { ideal: 24, max: 30 },
-              facingMode: { exact: mode },
-            },
-            audio: false,
-          });
-        } catch {
+
+        if (requireExact) {
+          // Explicit mobile camera flip: force exact front/back lens first
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                width: { ideal: 640, max: 1280 },
+                height: { ideal: 480, max: 720 },
+                frameRate: { ideal: 24, max: 30 },
+                facingMode: { exact: mode },
+              },
+              audio: false,
+            });
+          } catch {
+            // Fall through to ideal / generic camera below
+          }
+        }
+
+        if (!stream) {
           try {
             stream = await navigator.mediaDevices.getUserMedia({
               video: {
@@ -280,7 +295,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
               audio: false,
             });
           } catch {
-            // Universal fallback: handles desktop/single-camera devices
+            // Universal fallback: handles webcams/devices rejecting resolution/facingMode constraints
             stream = await navigator.mediaDevices.getUserMedia({
               video: true,
               audio: false,
@@ -290,7 +305,9 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
 
         localStreamRef.current = stream;
         if (localVideoRef.current) {
-          localVideoRef.current.srcObject = stream;
+          if (localVideoRef.current.srcObject !== stream) {
+            localVideoRef.current.srcObject = stream;
+          }
           localVideoRef.current.muted = true;
           localVideoRef.current.playsInline = true;
           localVideoRef.current.play().catch(() => {});
@@ -348,8 +365,12 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
         }
       });
     } else {
-      // No local camera stream at startup (e.g. denied/unavailable): add sendrecv transceiver so peer video works & camera can turn on later
-      const transceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
+      // No local camera stream at startup (e.g. denied/unavailable): add sendrecv transceiver with a stream so peer video works & camera can turn on later
+      const placeholderStream = new MediaStream();
+      const transceiver = pc.addTransceiver('video', {
+        direction: 'sendrecv',
+        streams: [placeholderStream],
+      });
       videoSenderRef.current = transceiver.sender;
     }
 
@@ -359,6 +380,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       if (!remoteStream) {
         remoteStream = new MediaStream([event.track]);
       }
+      remoteStreamRef.current = remoteStream;
       if (remoteVideoRef.current) {
         if (remoteVideoRef.current.srcObject !== remoteStream) {
           remoteVideoRef.current.srcObject = remoteStream;
@@ -369,9 +391,12 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       }
       setStatus('connected');
 
-      // Auto-resume playback if track gets unmuted after temporary packet drop
+      // Auto-resume playback if track gets unmuted (e.g. after packet drop or peer turned Cam On)
       event.track.onunmute = () => {
         if (remoteVideoRef.current) {
+          if (remoteStreamRef.current && remoteVideoRef.current.srcObject !== remoteStreamRef.current) {
+            remoteVideoRef.current.srcObject = remoteStreamRef.current;
+          }
           remoteVideoRef.current.play().catch(() => {});
         }
       };
@@ -389,6 +414,9 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       const state = pc.iceConnectionState;
       if (state === 'connected' || state === 'completed') {
         setStatus('connected');
+        if (remoteVideoRef.current && remoteVideoRef.current.paused) {
+          remoteVideoRef.current.play().catch(() => {});
+        }
       } else if (state === 'disconnected') {
         if (remoteVideoRef.current) {
           remoteVideoRef.current.play().catch(() => {});
@@ -399,6 +427,15 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
           pc.createOffer({ iceRestart: true })
             .then((offer) => pc.setLocalDescription(offer).then(() => sendSignalRef.current('offer', offer)))
             .catch(() => setStatus('ended'));
+        }
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') {
+        setStatus('connected');
+        if (remoteVideoRef.current && remoteVideoRef.current.paused) {
+          remoteVideoRef.current.play().catch(() => {});
         }
       }
     };
@@ -418,7 +455,11 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
 
     if (type === 'preview-camera-state') {
       const cameraOff = Boolean((data as { cameraOff?: boolean })?.cameraOff);
+      peerCameraOffRef.current = cameraOff;
       setPeerCameraOff(cameraOff);
+      if (!cameraOff && remoteVideoRef.current) {
+        remoteVideoRef.current.play().catch(() => {});
+      }
       return;
     }
 
@@ -539,6 +580,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
     pendingRawSignalsRef.current = [];
     isCameraOffRef.current = false;
     setIsCameraOff(false);
+    peerCameraOffRef.current = false;
     setPeerCameraOff(false);
     setErrorMessage(null);
     setCameraNotice(null);
@@ -554,7 +596,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
     // Keep screen awake while preview is open
     acquireWakeLockRef.current();
 
-    // Anti-freeze watchdog: Checks every 2.5s if remote video paused or got stuck on a frame
+    // Anti-freeze watchdog: resumes stalled remote video & clears stale peerCameraOff if live frames advance
     let lastVideoTime = -1;
     let stuckCount = 0;
     const watchdogInterval = setInterval(() => {
@@ -563,17 +605,22 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       const videoEl = remoteVideoRef.current;
       if (!videoEl) return;
 
-      if (videoEl.paused) {
+      if (videoEl.paused && !peerCameraOffRef.current) {
         videoEl.play().catch(() => {});
       }
 
       if (videoEl.currentTime > 0) {
         if (videoEl.currentTime === lastVideoTime) {
           stuckCount++;
-          if (stuckCount >= 2) {
+          if (stuckCount >= 2 && !peerCameraOffRef.current) {
             videoEl.play().catch(() => {});
           }
         } else {
+          // Video frames are actively advancing: clear stale peerCameraOff if a resume signal lagged
+          if (peerCameraOffRef.current && videoEl.videoWidth > 0) {
+            peerCameraOffRef.current = false;
+            setPeerCameraOff(false);
+          }
           lastVideoTime = videoEl.currentTime;
           stuckCount = 0;
         }
@@ -588,7 +635,8 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
     });
 
     const setup = async () => {
-      const stream = await startCameraRef.current('user');
+      // On startup, never require exact facingMode so laptops and all mobile cameras open immediately
+      const stream = await startCameraRef.current('user', false, false);
       if (!isMounted) {
         if (stream) {
           stream.getTracks().forEach((t) => t.stop());
@@ -615,6 +663,9 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       if (isInitiatorRef.current) {
         setStatus('requesting');
         await sendSignalRef.current('preview-invite');
+        if (isCameraOffRef.current) {
+          sendSignalRef.current('preview-camera-state', { cameraOff: true }).catch(() => {});
+        }
 
         let retries = 0;
         inviteInterval = setInterval(() => {
@@ -628,15 +679,26 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       } else {
         setStatus('connecting');
         await sendSignalRef.current('preview-accept');
+        if (isCameraOffRef.current) {
+          sendSignalRef.current('preview-camera-state', { cameraOff: true }).catch(() => {});
+        }
 
         let acceptRetries = 0;
         acceptInterval = setInterval(() => {
-          if (!isMounted || acceptRetries >= 10 || statusRef.current === 'connected' || hasAnsweredRef.current) {
+          const pc = pcRef.current;
+          const iceState = pc?.iceConnectionState;
+          const isIceConnected = iceState === 'connected' || iceState === 'completed';
+          if (!isMounted || acceptRetries >= 12 || isIceConnected) {
             if (acceptInterval) clearInterval(acceptInterval);
             return;
           }
           acceptRetries++;
-          sendSignalRef.current('preview-accept').catch(() => {});
+          if (!hasAnsweredRef.current) {
+            sendSignalRef.current('preview-accept').catch(() => {});
+          } else if (pc?.localDescription?.type === 'answer') {
+            // Re-send answer if ICE has not yet connected in case the original answer packet was dropped
+            sendSignalRef.current('answer', pc.localDescription).catch(() => {});
+          }
         }, 1500);
       }
     };
@@ -653,6 +715,26 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]); // STABLE: strictly depends only on isOpen!
+
+  // Ensure local & remote video elements always retain their attached MediaStreams across camera/layout toggles
+  useEffect(() => {
+    if (!isCameraOff && localVideoRef.current && localStreamRef.current) {
+      if (localVideoRef.current.srcObject !== localStreamRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+      }
+      localVideoRef.current.muted = true;
+      localVideoRef.current.playsInline = true;
+      localVideoRef.current.play().catch(() => {});
+    }
+    if (remoteVideoRef.current && remoteStreamRef.current) {
+      if (remoteVideoRef.current.srcObject !== remoteStreamRef.current) {
+        remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      }
+      remoteVideoRef.current.muted = true;
+      remoteVideoRef.current.playsInline = true;
+      remoteVideoRef.current.play().catch(() => {});
+    }
+  }, [isCameraOff, isFullScreen, peerCameraOff, status]);
 
   // Switch Off / Switch On Local Camera without ending the call or dropping WebRTC peer connection
   const toggleCamera = useCallback(async () => {
@@ -673,7 +755,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
         sendSignalRef.current('preview-camera-state', { cameraOff: true }).catch(() => {});
       } else {
         // Switch ON camera: re-acquire current facingMode lens and attach seamlessly via replaceTrack
-        const newStream = await startCamera(facingModeRef.current, true);
+        const newStream = await startCamera(facingModeRef.current, true, false);
         if (newStream && newStream.getVideoTracks().length > 0) {
           const newTrack = newStream.getVideoTracks()[0];
           isCameraOffRef.current = false;
@@ -707,7 +789,8 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       // Back camera should NEVER be mirrored! Front camera mirrors by default
       setIsLocalMirrored(nextMode === 'user');
 
-      const newStream = await startCamera(nextMode, true);
+      // Require exact lens only on explicit mobile camera flip
+      const newStream = await startCamera(nextMode, true, true);
       if (newStream && newStream.getVideoTracks().length > 0) {
         const newTrack = newStream.getVideoTracks()[0];
         const sender = getVideoSender();
@@ -725,7 +808,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
         setFacingMode(prevMode);
         setIsLocalMirrored(prevMode === 'user');
         if (!isCameraOffRef.current) {
-          const fallbackStream = await startCamera(prevMode, true);
+          const fallbackStream = await startCamera(prevMode, true, false);
           if (fallbackStream && fallbackStream.getVideoTracks().length > 0) {
             const sender = getVideoSender();
             await sender?.replaceTrack(fallbackStream.getVideoTracks()[0]).catch(() => {});
@@ -745,7 +828,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
       className={
         isFullScreen
           ? 'fixed inset-0 z-[90] flex items-center justify-center bg-black/80 backdrop-blur-[2px] p-2 sm:p-4 select-none animate-in fade-in duration-200'
-          : 'w-full h-full flex flex-col bg-[#1e1e1e] text-white select-none overflow-hidden relative'
+          : 'flex-1 min-h-0 min-w-0 w-full h-full flex flex-col bg-[#1e1e1e] text-white select-none overflow-hidden relative'
       }
       onDoubleClick={(e) => {
         // Double-click outside modal instantly closes in fullscreen mode
@@ -757,7 +840,7 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
         className={
           isFullScreen
             ? 'w-full max-w-4xl h-[92vh] max-h-[92vh] bg-[#1e1e1e] text-white rounded-2xl shadow-2xl border border-[#3e3e42] flex flex-col overflow-hidden transition-all duration-200'
-            : 'w-full h-full flex flex-col overflow-hidden bg-[#1e1e1e]'
+            : 'flex-1 min-h-0 min-w-0 w-full h-full flex flex-col overflow-hidden bg-[#1e1e1e]'
         }
       >
         {/* Office Title Bar */}
@@ -918,6 +1001,8 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
             autoPlay
             playsInline
             muted
+            onLoadedMetadata={() => remoteVideoRef.current?.play().catch(() => {})}
+            onCanPlay={() => remoteVideoRef.current?.play().catch(() => {})}
             onWaiting={() => remoteVideoRef.current?.play().catch(() => {})}
             onStalled={() => remoteVideoRef.current?.play().catch(() => {})}
             className={`w-full h-full object-cover transition-all duration-300 ${
@@ -978,8 +1063,18 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
             </div>
           )}
 
-          {/* Picture-in-Picture Local Video (Self) in Corner */}
+          {/* Picture-in-Picture Local Video (Self) in Corner — <video> remains mounted so toggling Cam Off -> Cam On preserves srcObject */}
           <div className="absolute top-2 right-2 w-16 h-20 sm:w-24 sm:h-32 md:w-28 md:h-36 rounded-xl overflow-hidden border border-white/30 shadow-lg z-20 bg-neutral-900 group flex items-center justify-center">
+            <video
+              ref={localVideoRef}
+              autoPlay
+              playsInline
+              muted
+              onLoadedMetadata={() => localVideoRef.current?.play().catch(() => {})}
+              className={`w-full h-full object-cover transition-transform duration-200 ${
+                isLocalMirrored ? 'scale-x-[-1]' : 'scale-x-100'
+              } ${isCameraOff ? 'hidden' : 'block'}`}
+            />
             {isCameraOff ? (
               <button
                 type="button"
@@ -997,15 +1092,6 @@ export const VideoPreviewModal: React.FC<VideoPreviewModalProps> = ({
               </button>
             ) : (
               <>
-                <video
-                  ref={localVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className={`w-full h-full object-cover transition-transform duration-200 ${
-                    isLocalMirrored ? 'scale-x-[-1]' : 'scale-x-100'
-                  }`}
-                />
                 {/* Quick Flip Camera + Mirror overlay buttons in PiP corner (always visible on mobile touchscreens) */}
                 <div className="absolute top-1 right-1 flex items-center space-x-1 opacity-95 sm:opacity-0 group-hover:opacity-100 transition-opacity">
                   <button

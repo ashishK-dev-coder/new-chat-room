@@ -903,16 +903,20 @@ export default function WordChatApp() {
     };
   }, [roomId]);
 
-  // Keep lastActivityTime fresh while video call is open so call is never interrupted by inactivity
+  // Keep lastActivityTime fresh while video call is open so call is never interrupted by inactivity,
+  // and keep rapid signaling active during the WebRTC handshake window
+  const callHandshakeUntilRef = useRef<number>(0);
   useEffect(() => {
-    if (isPreviewActive || showPreviewConfirm || incomingPreviewInvite !== null) {
+    if (isPreviewActive || showPreviewConfirm || incomingPreviewInvite !== null || isVoiceCallActive || showVoiceCallConfirm || incomingVoiceInvite !== null) {
       lastActivityTime.current = Date.now();
+      callHandshakeUntilRef.current = Date.now() + 25000;
+      runSyncRef.current();
       const keepAliveTimer = setInterval(() => {
         lastActivityTime.current = Date.now();
       }, 5000);
       return () => clearInterval(keepAliveTimer);
     }
-  }, [isPreviewActive, showPreviewConfirm, incomingPreviewInvite]);
+  }, [isPreviewActive, showPreviewConfirm, incomingPreviewInvite, isVoiceCallActive, showVoiceCallConfirm, incomingVoiceInvite]);
 
   // Compute total words currently displayed on the page (visible only when unlocked)
   const wordCount = useMemo(() => {
@@ -950,6 +954,7 @@ export default function WordChatApp() {
   }, [messages, isUnlocked, roomId]);
 
   // Send WebRTC Signal to Peer Author
+  const lastCandidateSyncKickRef = useRef<number>(0);
   const sendSignal = useCallback(
     async (type: WebRTCSignal['type'], data?: unknown) => {
       const activeId =
@@ -968,7 +973,15 @@ export default function WordChatApp() {
             data,
           }),
         });
-        runSyncRef.current();
+        if (type === 'candidate' || type === 'voice-candidate') {
+          const now = Date.now();
+          if (now - lastCandidateSyncKickRef.current > 400) {
+            lastCandidateSyncKickRef.current = now;
+            runSyncRef.current();
+          }
+        } else if (type !== 'typing') {
+          runSyncRef.current();
+        }
       } catch (err) {
         console.error('Signal transmission error:', err);
       }
@@ -1672,14 +1685,24 @@ export default function WordChatApp() {
     let isMounted = true;
     let syncTimeout: NodeJS.Timeout | null = null;
     let lastSyncTag = '';
+    let isSyncInFlight = false;
+    let needsFollowUpSync = false;
 
     const runSync = async () => {
+      const activeId = tabAuthorIdRef.current || tabAuthorId;
+      if (!activeId || !roomId || !isMounted) return;
+
+      if (isSyncInFlight) {
+        needsFollowUpSync = true;
+        return;
+      }
+
       if (syncTimeout) {
         clearTimeout(syncTimeout);
         syncTimeout = null;
       }
-      const activeId = tabAuthorIdRef.current || tabAuthorId;
-      if (!activeId || !roomId || !isMounted) return;
+      isSyncInFlight = true;
+      needsFollowUpSync = false;
 
       try {
         const res = await fetch(
@@ -1803,12 +1826,21 @@ export default function WordChatApp() {
       } catch {
         // ignore offline sync
       } finally {
+        isSyncInFlight = false;
         if (isMounted) {
+          if (needsFollowUpSync) {
+            needsFollowUpSync = false;
+            syncTimeout = setTimeout(runSync, 150);
+            return;
+          }
+
           const isCallNegotiating =
             showPreviewConfirmRef.current ||
             incomingPreviewInviteRef.current !== null ||
             showVoiceCallConfirmRef.current ||
-            incomingVoiceInviteRef.current !== null;
+            incomingVoiceInviteRef.current !== null ||
+            ((isPreviewActiveRef.current || isVoiceCallActiveRef.current) &&
+              Date.now() < callHandshakeUntilRef.current);
 
           const isCallConnected =
             (isPreviewActiveRef.current && !showPreviewConfirmRef.current) ||
@@ -1816,9 +1848,9 @@ export default function WordChatApp() {
 
           let nextDelay = 15000;
           if (isCallNegotiating) {
-            nextDelay = 1200; // 1.2s rapid sync only during call setup & handshake
+            nextDelay = 1000; // 1s rapid sync during call setup & WebRTC SDP/ICE handshake
           } else if (isCallConnected) {
-            nextDelay = 10000; // 10s during active call (audio/video runs P2P directly over UDP STUN)
+            nextDelay = 6000; // 6s during active call so camera toggles/signals arrive quickly even if SSE lags
           } else if (document.hidden) {
             nextDelay = 45000; // 45s when in background / screen off (instant wakeup on visibility)
           } else if (!isUnlockedRef.current) {
@@ -1852,7 +1884,7 @@ export default function WordChatApp() {
       if (syncTimeout) clearTimeout(syncTimeout);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [isIdentityReady, roomId, tabAuthorId, playNotificationSound, isPreviewActive, showPreviewConfirm, incomingPreviewInvite]);
+  }, [isIdentityReady, roomId, tabAuthorId, playNotificationSound]);
 
   // Auto-cut video preview and voice call immediately if THIS author logs out
   useEffect(() => {
@@ -2360,8 +2392,16 @@ export default function WordChatApp() {
           <div
             style={{
               order: videoPlacement === 'left' ? 1 : 3,
+              width:
+                !isFullScreenVideo && !(isMobilePortrait && videoLayoutOrientation === 'vertical')
+                  ? `calc(${videoSplitPercent}% - 4px)`
+                  : '100%',
+              height:
+                !isFullScreenVideo && isMobilePortrait && videoLayoutOrientation === 'vertical'
+                  ? `calc(${videoSplitPercent}% - 5px)`
+                  : '100%',
               flex: !isFullScreenVideo
-                ? `0 0 ${videoSplitPercent}%`
+                ? `0 0 calc(${videoSplitPercent}% - ${isMobilePortrait && videoLayoutOrientation === 'vertical' ? 5 : 4}px)`
                 : '1 1 100%',
             }}
             className={
